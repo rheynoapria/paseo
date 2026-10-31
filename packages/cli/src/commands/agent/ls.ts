@@ -42,6 +42,11 @@ export interface AgentListItem extends Pick<
   background: boolean;
   labels: Record<string, string>;
   workspaceId: string | null;
+  // ENLABS: for the dashboard's Home (Workbench sessions): whether a session waits on the owner and why, and how
+  // many permission requests are open (updatedAt comes from upstream). JSON output only (no table columns).
+  requiresAttention?: boolean;
+  attentionReason?: string | null;
+  pendingPermissions?: number;
 }
 
 /** Helper to get relative time string */
@@ -118,6 +123,9 @@ function toListItem(agent: AgentSnapshotPayload): AgentListItem {
     background: agent.background === true,
     labels: agent.labels,
     workspaceId: agent.workspaceId ?? null,
+    requiresAttention: agent.requiresAttention ?? false,
+    attentionReason: agent.attentionReason ?? null,
+    pendingPermissions: agent.pendingPermissions?.length ?? 0,
   };
 }
 
