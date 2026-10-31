@@ -102,6 +102,7 @@ import { ComposerInputPresentation } from "./presentation";
 import { resolveComposerInputMode, type ComposerInputMode } from "@/composer/input-mode";
 import { pasteLinkedClipboardText } from "@/composer/pasted-text";
 import type { NativePastedFile } from "@/composer/native-pasted-image";
+import { hasCoarsePointer } from "@/enlabs/touch";
 import {
   EditingTextInput,
   type EditingTextInputHandle as ComposerTextInputHandle,
@@ -1942,11 +1943,12 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
 
     const hasHardwareKeyboard = useHardwareKeyboardPresent();
     const shouldHandleKeyPress = supportsConfigurableComposerSendKeys;
-    const shouldSubmitOnEnter = resolveShouldSubmitOnEnter({
-      supportsConfigurableComposerSendKeys,
-      hasHardwareKeyboard,
-      isElectron: getIsElectron(),
-    });
+    const shouldSubmitOnEnter =
+      resolveShouldSubmitOnEnter({
+        supportsConfigurableComposerSendKeys,
+        hasHardwareKeyboard,
+        isElectron: getIsElectron(),
+      }) && !hasCoarsePointer();
     const composerSubmitBehavior = resolveComposerSubmitBehavior(
       shouldSubmitOnEnter,
       sendShortcut,
