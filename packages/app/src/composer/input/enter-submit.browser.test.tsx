@@ -97,6 +97,20 @@ function renderComposer(options: {
   return render(tree);
 }
 
+function stubTouchScreen() {
+  const original = window.matchMedia.bind(window);
+  const coarse: MediaQueryList = Object.assign(new EventTarget(), {
+    matches: true,
+    media: "(pointer: coarse)",
+    onchange: null,
+    addListener: () => undefined,
+    removeListener: () => undefined,
+  });
+  vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+    query === coarse.media ? coarse : original(query),
+  );
+}
+
 describe("MessageInput Enter-to-send across compact and desktop/touch capabilities", () => {
   beforeEach(() => {
     delete window.paseoDesktop;
@@ -165,6 +179,68 @@ describe("MessageInput Enter-to-send across compact and desktop/touch capabiliti
     await userEvent.keyboard("{Enter}");
     await expect.element(textbox).toHaveValue("touch draft\n");
     expect(submitted).toEqual([]);
+  });
+
+  describe("on a touch screen with a physical keyboard", () => {
+    beforeEach(stubTouchScreen);
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each(["enter", "mod-enter"] as const)(
+      "adds a line on Enter and sends on Ctrl+Enter or Cmd+Enter (setting: %s)",
+      async (sendShortcut) => {
+        const submitted: MessagePayload[] = [];
+        renderComposer({
+          sendShortcut,
+          pointer: COARSE_POINTER_SOURCE,
+          hardwareKeyboard: NO_HARDWARE_KEYBOARD,
+          onSubmit: (payload) => submitted.push(payload),
+        });
+
+        const textbox = page.getByRole("textbox", { name: "Message agent..." });
+        await textbox.click();
+        await userEvent.type(textbox, "line 1");
+        await userEvent.keyboard("{Enter}");
+        await userEvent.type(textbox, "line 2");
+        await userEvent.keyboard("{Control>}{Shift>}{Enter}{/Shift}{/Control}");
+        expect(submitted).toEqual([]);
+
+        await userEvent.keyboard("{Control>}{Enter}{/Control}");
+        expect(submitted).toHaveLength(1);
+        expect(submitted[0]?.text.trimEnd()).toBe("line 1\nline 2");
+
+        await userEvent.type(textbox, "again");
+        await userEvent.keyboard("{Meta>}{Enter}{/Meta}");
+        expect(submitted).toHaveLength(2);
+        expect(submitted[1]?.text).toContain("again");
+      },
+    );
+
+    it("sends on Ctrl+Enter while the keyboard is still composing the last word", async () => {
+      const submitted: MessagePayload[] = [];
+      renderComposer({ onSubmit: (payload) => submitted.push(payload) });
+
+      const textbox = page.getByRole("textbox", { name: "Message agent..." });
+      await textbox.click();
+      await userEvent.type(textbox, "halo ");
+      const input = textbox.element() as HTMLTextAreaElement;
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      input.setRangeText("dunia", input.value.length, input.value.length, "end");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          ctrlKey: true,
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0]?.text).toBe("halo dunia");
+    });
   });
 
   // Keep this last: getIsElectron() latches true once window.paseoDesktop is observed.

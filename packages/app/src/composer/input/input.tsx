@@ -102,7 +102,7 @@ import { ComposerInputPresentation } from "./presentation";
 import { resolveComposerInputMode, type ComposerInputMode } from "@/composer/input-mode";
 import { pasteLinkedClipboardText } from "@/composer/pasted-text";
 import type { NativePastedFile } from "@/composer/native-pasted-image";
-import { hasCoarsePointer } from "@/enlabs/touch";
+import { hasCoarsePointer, isTouchSendChord } from "@/enlabs/touch";
 import {
   EditingTextInput,
   type EditingTextInputHandle as ComposerTextInputHandle,
@@ -473,6 +473,22 @@ function SendButtonContent({
   );
 }
 
+// ENLABS: on a touch screen Enter adds a line and Ctrl/Cmd+Enter sends, whatever the setting says.
+function resolveComposerEnter(
+  sendShortcut: SendShortcut,
+  hasHardwareKeyboard: boolean,
+): { sendShortcut: SendShortcut; submitOnEnter: boolean } {
+  if (supportsConfigurableComposerSendKeys && hasCoarsePointer()) {
+    return { sendShortcut: "mod-enter", submitOnEnter: true };
+  }
+  const submitOnEnter = resolveShouldSubmitOnEnter({
+    supportsConfigurableComposerSendKeys,
+    hasHardwareKeyboard,
+    isElectron: getIsElectron(),
+  });
+  return { sendShortcut, submitOnEnter };
+}
+
 interface DesktopKeyPressContext {
   onKeyPressCallback: ((event: ComposerKeyPressEvent) => boolean) | undefined;
   input: ComposerKeyPressEvent["input"];
@@ -491,7 +507,9 @@ function handleDesktopKeyPressImpl(
   event: WebTextInputKeyPressEvent,
   ctx: DesktopKeyPressContext,
 ): void {
-  if (isImeComposingKeyboardEvent(event.nativeEvent)) return;
+  // ENLABS: Android keyboards keep the last word composing, so the send chord must work during it.
+  if (isImeComposingKeyboardEvent(event.nativeEvent) && !isTouchSendChord(event.nativeEvent))
+    return;
 
   const { shiftKey, metaKey, ctrlKey, altKey } = event.nativeEvent;
 
@@ -1384,7 +1402,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       voiceAgentId,
       isAgentRunning,
       defaultSendBehavior,
-      sendShortcut,
+      sendShortcut: configuredSendShortcut,
       onQueue,
       onSubmitLoadingPress,
       onKeyPressCallback,
@@ -1942,13 +1960,11 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     );
 
     const hasHardwareKeyboard = useHardwareKeyboardPresent();
+    const { sendShortcut, submitOnEnter: shouldSubmitOnEnter } = resolveComposerEnter(
+      configuredSendShortcut,
+      hasHardwareKeyboard,
+    );
     const shouldHandleKeyPress = supportsConfigurableComposerSendKeys;
-    const shouldSubmitOnEnter =
-      resolveShouldSubmitOnEnter({
-        supportsConfigurableComposerSendKeys,
-        hasHardwareKeyboard,
-        isElectron: getIsElectron(),
-      }) && !hasCoarsePointer();
     const composerSubmitBehavior = resolveComposerSubmitBehavior(
       shouldSubmitOnEnter,
       sendShortcut,
