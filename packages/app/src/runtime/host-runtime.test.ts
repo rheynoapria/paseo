@@ -30,6 +30,7 @@ import { checkoutStatusQueryKey } from "@/git/query-keys";
 import { upsertDesktopDaemonConnection } from "./daemon-start-service";
 import {
   buildRoutedProbeClientConfig,
+  routedFrameTransport,
   HostRuntimeController,
   HostRuntimeStore,
   readInitialDaemonConnectionHint,
@@ -150,6 +151,10 @@ class FakeDaemonClient {
 
   observeHosts() {
     return subscriptionFixture(this.hostDirectory, () => () => {});
+  }
+
+  async listHosts(): Promise<HostDirectory> {
+    return this.hostDirectory;
   }
 
   public ownedSubscriptions = true;
@@ -6339,6 +6344,91 @@ describe("HostRuntimeStore", () => {
     store.syncHosts([]);
   });
 
+  it("adds and removes hosts through the daemon that serves the page", async () => {
+    const registered = new Map<string, HostDirectory["hosts"][number]>();
+    const directory = (): HostDirectory => ({
+      self: { serverId: "srv_serving", label: "serving" },
+      hosts: [...registered.values()],
+    });
+    const serving = Object.assign(makeConnectedProbeClient(5), {
+      connectedHosts: true,
+      listHosts: async () => directory(),
+      addHost: async ({ connection }: { connection: string }) => {
+        const row: HostDirectory["hosts"][number] = {
+          registrationId: "hst_1",
+          serverId: "srv_remote",
+          label: null,
+          source: { id: "owner", key: "k" },
+          metadata: {},
+          enabled: true,
+          status: "online",
+          targetDescription: new URL(connection).origin,
+          lastOnlineAt: null,
+          nextRetryAt: null,
+          error: null,
+        };
+        registered.set(row.registrationId, row);
+        return row;
+      },
+      updateHost: async (id: string, patch: { label?: string }) => {
+        const row = { ...registered.get(id)!, label: patch.label ?? null };
+        registered.set(id, row);
+        return row;
+      },
+      removeHost: async (id: string) => void registered.delete(id),
+    });
+    const dialed: HostConnection[] = [];
+    const store = new HostRuntimeStore({
+      storage: createMemoryHostRuntimeStorage({ "@paseo:e2e": "1" }),
+      replicaRowStore: createMemoryReplicaRowStore(),
+      deps: {
+        createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
+        connectToDaemon: async ({ host, connection }) => {
+          dialed.push(connection);
+          const isServing = connection.type === "directTcp";
+          const client = isServing ? serving : makeConnectedProbeClient(5);
+          return {
+            client: client as unknown as DaemonClient,
+            serverId: isServing ? "srv_serving" : host.serverId,
+            hostname: null,
+          };
+        },
+        getClientId: async () => "cid_serving",
+        readInitialConnectionHint: () => ({ listen: "paseo.example.com:443", useTls: true }),
+      },
+    });
+
+    await store.probeAndUpsertConnection({
+      connection: {
+        id: "direct:paseo.example.com:443",
+        type: "directTcp",
+        endpoint: "paseo.example.com:443",
+        useTls: true,
+      },
+    });
+    await waitForHostOnline(store, "srv_serving");
+    const added = await store.probeAndUpsertDirectConnection({
+      endpoint: "remote.example.com:443",
+      useTls: true,
+      password: "s3cret",
+    });
+
+    expect(added).toMatchObject({ serverId: "srv_remote", hostname: "test" });
+    expect(added.profile.password).toBeUndefined();
+    expect(added.profile.connections).toEqual([
+      { id: "via:srv_serving", type: "routed", originServerId: "srv_serving" },
+    ]);
+    expect(registered.get("hst_1")?.label).toBe("test");
+    expect(dialed.map((connection) => connection.id)).not.toContain(
+      "direct:remote.example.com:443",
+    );
+
+    await store.removeHost("srv_remote");
+    expect(registered.size).toBe(0);
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(["srv_serving"]);
+    store.syncHosts([]);
+  });
+
   it("authenticates Remote SSH probes with the entered daemon password and stores it verbatim", async () => {
     const store = createPairingStore({
       password: " s3cret ",
@@ -7331,6 +7421,7 @@ describe("HostRuntimeStore initial connection hint bootstrap", () => {
     const cancelledScopes: string[] = [];
     const openedScopes: string[] = [];
     const origin = {
+      getLastServerInfoMessage: () => null,
       subscribeRawMessages: () => () => undefined,
       subscribeHostFrames: () => () => undefined,
       subscribeConnectionStatus: () => () => undefined,
@@ -7375,6 +7466,27 @@ describe("HostRuntimeStore initial connection hint bootstrap", () => {
     expect(openedScopes).toHaveLength(1);
     expect(openedScopes[0]).not.toBe("cid_persisted_device");
     expect(cancelledScopes).toEqual([openedScopes[0]]);
+  });
+
+  it("offers chunked and compressed frames to a routed host only when the origin link has them", () => {
+    const origin = (features: Record<string, unknown>) =>
+      ({
+        getLastServerInfoMessage: () => ({ status: "server_info", serverId: "srv", features }),
+      }) as unknown as DaemonClient;
+
+    // paseo-gate relays a server_info without either feature.
+    expect(routedFrameTransport(origin({ connectedHosts: true }))).toEqual({
+      frameCodecs: [],
+      capabilities: { binary_chunking_v1: false },
+    });
+    expect(routedFrameTransport(null)).toEqual({
+      frameCodecs: [],
+      capabilities: { binary_chunking_v1: false },
+    });
+    expect(
+      routedFrameTransport(origin({ binaryChunkingV1: true, frameCodecs: ["deflate-raw"] }))
+        .capabilities,
+    ).toEqual({});
   });
 
   it("submitHostPassword connects with user password", async () => {

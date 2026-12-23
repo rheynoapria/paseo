@@ -74,6 +74,11 @@ import { getOrCreateClientId } from "@/utils/client-id";
 import { z } from "zod";
 import { readValidatedString } from "@/storage/validated-storage";
 import {
+  addHostThroughGateway,
+  isOnThisDevice,
+  removeHostFromGateway,
+} from "@/enlabs/serving-daemon";
+import {
   isLocalIpcConnection,
   orderConnectionsForProbe,
   selectBestConnection,
@@ -627,6 +632,21 @@ function createRoutedTransportFactory(
   return (options) => createHostChannelTransport(getOrigin(), serverId, scopeId, null)(options);
 }
 
+/**
+ * ENLABS: paseo-gate keeps chunked and compressed frames out of the origin link and removes both features from every
+ * server_info it relays. A routed hello must not offer what its own server_info will deny: the host would send frames
+ * that this client then rejects, and the route would drop and reopen in a loop.
+ */
+export function routedFrameTransport(
+  origin: Pick<DaemonClient, "getLastServerInfoMessage"> | null,
+): Pick<DaemonClientConfig, "frameCodecs" | "capabilities"> {
+  const features = origin?.getLastServerInfoMessage()?.features;
+  return {
+    frameCodecs: features?.frameCodecs?.length ? createAppFrameCodecs() : [],
+    capabilities: features?.binaryChunkingV1 ? {} : { [CLIENT_CAPS.binaryChunkingV1]: false },
+  };
+}
+
 export async function buildRoutedProbeClientConfig(params: {
   getOrigin: () => DaemonClient;
   serverId: string;
@@ -639,17 +659,18 @@ export async function buildRoutedProbeClientConfig(params: {
   const clientId = await (params.getClientId ?? getOrCreateClientId)();
   const probeScopeId = params.probeScopeId ?? crypto.randomUUID();
   const appIdentity = (params.resolveClientIdentity ?? resolveAppClientIdentity)();
+  const frameTransport = routedFrameTransport(params.getOrigin());
   return {
     url: "ws://routed-host/ws",
     clientId,
     clientType: appIdentity.clientType,
     clientInfo: appIdentity.clientInfo,
-    frameCodecs: createAppFrameCodecs(),
+    frameCodecs: frameTransport.frameCodecs,
     transportFactory: createRoutedTransportFactory(params.getOrigin, params.serverId, probeScopeId),
     reconnect: { enabled: false },
     logger: createHostLogger(() => params.serverId),
     appVersion: resolveAppVersion() ?? undefined,
-    ...(params.capabilities ? { capabilities: params.capabilities } : {}),
+    capabilities: { ...params.capabilities, ...frameTransport.capabilities },
     ...(params.trace ? { trace: params.trace } : {}),
     createPluginClientBundleStore: createHostPluginClientBundleStore,
   };
@@ -697,8 +718,11 @@ function createDefaultDeps(
         ...(host.password ? { password: host.password } : {}),
       } satisfies Omit<DaemonClientConfig, "url">;
       if (connection.type === "routed") {
+        const frameTransport = routedFrameTransport(resolveOrigin(connection.originServerId));
         return new DaemonClient({
           ...base,
+          frameCodecs: frameTransport.frameCodecs,
+          capabilities: { ...appCapabilities, ...frameTransport.capabilities },
           url: "ws://routed-host/ws",
           transportFactory: createRoutedTransportFactory(
             () => getConnectedOrigin(connection.originServerId),
@@ -2250,9 +2274,7 @@ export class HostRuntimeStore {
       return;
     }
 
-    const initialHint = this.deps.readInitialConnectionHint
-      ? this.deps.readInitialConnectionHint()
-      : readInitialDaemonConnectionHint();
+    const initialHint = this.readInitialConnectionHint();
     if (initialHint) {
       const bootstrapped = await this.bootstrapInitialConnectionHint(initialHint);
       if (bootstrapped) {
@@ -2565,16 +2587,90 @@ export class HostRuntimeStore {
   }): Promise<{ profile: HostProfile; serverId: string; hostname: string | null }> {
     const endpoint = normalizeHostPort(input.endpoint);
     const password = input.password?.trim();
-    return this.probeAndUpsertConnection({
-      label: input.label,
-      password,
-      connection: {
-        id: `direct:${endpoint}`,
-        type: "directTcp",
-        endpoint,
-        useTls: input.useTls ?? false,
-      },
+    const throughGateway = await this.addThroughServingDaemon({
+      endpoint,
+      useTls: input.useTls ?? false,
+      ...(password ? { password } : {}),
+      ...(input.label ? { label: input.label } : {}),
     });
+    if (throughGateway && !(throughGateway instanceof Error)) return throughGateway;
+    try {
+      return await this.probeAndUpsertConnection({
+        label: input.label,
+        password,
+        connection: {
+          id: `direct:${endpoint}`,
+          type: "directTcp",
+          endpoint,
+          useTls: input.useTls ?? false,
+        },
+      });
+    } catch (error) {
+      // The daemon says why it can't reach the host; the browser only knows that the socket closed.
+      if (throughGateway && !getConnectionHelloRejection(error)) throw throughGateway;
+      throw error;
+    }
+  }
+
+  private readInitialConnectionHint(): InitialDaemonConnectionHint | null {
+    return this.deps.readInitialConnectionHint
+      ? this.deps.readInitialConnectionHint()
+      : readInitialDaemonConnectionHint();
+  }
+
+  /** ENLABS: the online daemon that serves this page, see `@/enlabs/serving-daemon`. */
+  private getServingDaemon(): { serverId: string; client: DaemonClient } | null {
+    const hint = this.readInitialConnectionHint();
+    const connectionId = hint ? connectionFromListen(hint.listen)?.id : undefined;
+    const host = connectionId
+      ? this.hosts.find((entry) => entry.connections.some(({ id }) => id === connectionId))
+      : undefined;
+    const client = host ? this.getClient(host.serverId) : null;
+    if (!host || !client?.isConnected) return null;
+    if (!client.getLastServerInfoMessage()?.features?.connectedHosts) return null;
+    return { serverId: host.serverId, client };
+  }
+
+  /** Returns null when no daemon serves this page, or the error when that daemon can't reach the host. */
+  private async addThroughServingDaemon(input: {
+    endpoint: string;
+    useTls: boolean;
+    password?: string;
+    label?: string;
+  }): Promise<{ profile: HostProfile; serverId: string; hostname: string | null } | Error | null> {
+    const gateway = isOnThisDevice(input.endpoint) ? null : this.getServingDaemon();
+    if (!gateway) return null;
+    const result = await addHostThroughGateway(gateway.client, input);
+    if (result.status === "unreachable") return result.error;
+    const { serverId, registrationId } = result;
+    const connection: HostConnection = {
+      id: `via:${gateway.serverId}`,
+      type: "routed",
+      originServerId: gateway.serverId,
+    };
+    const probeHost: HostProfile = {
+      serverId,
+      label: serverId,
+      appearance: defaultHostAppearance(),
+      lifecycle: {},
+      connections: [connection],
+      preferredConnectionId: connection.id,
+      createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(0).toISOString(),
+    };
+    const { client } = await this.deps.connectToDaemon({ host: probeHost, connection });
+    const hostname = client.getLastServerInfoMessage()?.hostname ?? null;
+    const label = input.label ?? result.label ?? hostname ?? undefined;
+    if (label && label !== result.label)
+      await gateway.client.updateHost(registrationId, { label }).catch(() => undefined);
+    const profile = await this.upsertHostConnection({
+      serverId,
+      label,
+      connection,
+      preferConnection: true,
+      existingClient: client,
+    });
+    return { profile, serverId, hostname };
   }
 
   async probeAndUpsertRemoteSshConnection(input: {
@@ -2857,6 +2953,9 @@ export class HostRuntimeStore {
   }
 
   async removeHost(serverId: string): Promise<void> {
+    const gateway = this.getServingDaemon();
+    if (gateway && gateway.serverId !== serverId)
+      await removeHostFromGateway(gateway.client, serverId);
     await this.revokePushNotifications({ client: this.getClient(serverId), serverId });
     this.onHostTrustReset(serverId);
     const remaining = this.hosts.filter((daemon) => daemon.serverId !== serverId);
